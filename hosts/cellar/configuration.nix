@@ -24,6 +24,11 @@ _:
     mediaDir = "/mnt/storage/media";
     stateDir = "/mnt/storage/.state/nixarr";
 
+    vpn = {
+      enable = true;
+      wgConf = "/var/lib/secrets/mullvad-wg.conf";
+    };
+
     jellyfin = {
       enable = true;
       openFirewall = true;
@@ -32,8 +37,8 @@ _:
     transmission = {
       enable = true;
       openFirewall = true;
-      # vpn.enable = true;
-      # vpn.wgConf = "/data/.secret/wg.conf";
+      vpn.enable = true;
+      peerPort = 51413;
     };
 
     sonarr = {
