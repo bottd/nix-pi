@@ -1,4 +1,4 @@
-{ pkgs, lib, ... }:
+{ pkgs, lib, config, ... }:
 let
   # Seiko Epson. The TM-T20III's product ID is not pinned here on purpose:
   # scribe has exactly one Epson printer attached, and matching the vendor
@@ -13,10 +13,6 @@ let
   # Port for the authenticated ESC/POS bridge. Deliberately not 9100: no raw,
   # unauthenticated JetDirect listener exists on this host.
   bridgePort = 9110;
-
-  # Tailscale's CGNAT range. Every tailnet peer lives inside it, so this is
-  # the only source range CUPS will answer to.
-  tailnetCidr = "100.64.0.0/10";
 
   tokenFile = "/var/lib/secrets/receipt-printer-token";
 
@@ -35,13 +31,14 @@ let
     import http.server
     import json
     import os
+    import socket
     import socketserver
     import sys
     import threading
     import time
 
     DEVICE = os.environ.get("ESCPOS_DEVICE", "/dev/escpos0")
-    LISTEN_HOST = os.environ.get("ESCPOS_HOST", "0.0.0.0")
+    LISTEN_HOST = os.environ.get("ESCPOS_HOST", "::")
     LISTEN_PORT = int(os.environ.get("ESCPOS_PORT", "9110"))
     MAX_BODY = int(os.environ.get("ESCPOS_MAX_BODY", str(1 << 20)))
 
@@ -98,9 +95,9 @@ let
     def write_job(payload):
         """Write one job to the printer, serialised against every other job.
 
-        The in-process lock orders our own jobs; flock additionally keeps us from
-        interleaving with anything else that opens the node, such as a CUPS job
-        going through the file backend.
+        The in-process lock orders our own jobs. The flock is advisory and only
+        binds cooperating writers; usblp is what actually keeps a second opener
+        out, by failing the open with EBUSY, which surfaces here as a 502.
         """
         with _device_lock:
             fd = os.open(DEVICE, os.O_WRONLY)
@@ -165,12 +162,15 @@ let
 
         def reply(self, code, obj):
             body = json.dumps(obj).encode() + b"\n"
-            if code >= 400:
-                # We may not have drained the request body on the error paths, so
-                # do not try to keep the connection alive and resynchronise.
-                self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            if code >= 400:
+                # We may not have drained the request body on the error paths, so
+                # do not try to keep the connection alive and resynchronise. Say so
+                # in the response, or an HTTP/1.1 client will assume keep-alive and
+                # hit a reset on its next request.
+                self.close_connection = True
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -184,6 +184,11 @@ let
             return hmac.compare_digest(offered, TOKEN)
 
         def read_body(self):
+            # We only understand Content-Length framing. A chunked body would
+            # otherwise read as zero bytes: an empty receipt reported as printed,
+            # with the chunk framing left to be misparsed as the next request.
+            if self.headers.get("Transfer-Encoding"):
+                return None, "chunked bodies are not supported; send Content-Length"
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
@@ -258,10 +263,18 @@ let
 
 
     class Server(socketserver.ThreadingTCPServer):
+        # Dual stack. MagicDNS hands loge both an A (100.x) and an AAAA (fd7a:)
+        # record for scribe, and a client pinned to the v6 address must not get
+        # connection-refused.
+        address_family = socket.AF_INET6
         allow_reuse_address = True
         daemon_threads = True
         # A 1 GB Pi 3B+ has no business fielding a flood of concurrent jobs.
         request_queue_size = 8
+
+        def server_bind(self):
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            socketserver.ThreadingTCPServer.server_bind(self)
 
 
     def main():
@@ -275,9 +288,9 @@ let
         main()
   '';
 
-  # A test receipt written straight to the character device. This checks the
-  # USB path only, with CUPS and the bridge taken out of the picture, which is
-  # what you want when triaging "nothing prints".
+  # A test receipt written straight to the character device, with the bridge
+  # taken out of the picture. This is what isolates "the USB path is broken"
+  # from "the service is broken".
   printTest = pkgs.writeShellApplication {
     name = "scribe-print-test";
     runtimeInputs = [ pkgs.coreutils ];
@@ -300,7 +313,7 @@ let
         printf 'host   : %s\n' "$(uname -n)"
         printf 'time   : %s\n' "$(date -Is)"
         printf 'device : %s\n\n' "$dev"
-        printf 'Bypasses CUPS and the bridge.\n'
+        printf 'Bypasses the print bridge.\n'
         printf 'This is a test. Not a todo.\n'
         printf '================================\n'
         printf '\n\n\n\n'
@@ -324,6 +337,7 @@ let
       token="$(tr -d '\n' < "${tokenFile}")"
       echo "--- health ---"
       curl -fsS "http://127.0.0.1:${toString bridgePort}/health" || true
+      echo
       echo "--- test receipt ---"
       curl -fsS -X POST \
         -H "Authorization: Bearer $token" \
@@ -332,43 +346,46 @@ let
   };
 in
 {
+  # The printer is driven through usblp as a character device rather than
+  # through CUPS. That is a forced choice, not a shortcut:
+  #
+  #   * Epson ships no aarch64 CUPS driver for the TM-T20III, so any CUPS
+  #     queue here would have to be a raw one.
+  #   * CUPS cannot drive a raw queue over a file:// device at all -- see
+  #     cups-files.conf(5): "File devices cannot be used with 'raw' print
+  #     queues - a PPD file is required."
+  #   * services.printing.enable sets boot.blacklistedKernelModules =
+  #     [ "usblp" ], because the CUPS usb backend claims the device via
+  #     libusb instead. So CUPS and /dev/escpos0 are mutually exclusive.
+  #
+  # Nothing is lost: ESC/POS *is* this printer's native language, so the
+  # spooler was only ever going to be a pass-through. Ad-hoc printing is
+  # `cat file > /dev/escpos0` or a curl at the bridge.
+  services.printing.enable = false;
+
+  # usblp exposes the printer as a character device. Kept next to the udev
+  # rule and the blacklist assertion that make it usable.
+  boot.kernelModules = [ "usblp" ];
+
+  assertions = [
+    {
+      assertion = !(lib.elem "usblp" config.boot.blacklistedKernelModules);
+      message = ''
+        scribe drives the TM-T20III through usblp at ${device}, but usblp is
+        blacklisted -- almost certainly because something enabled
+        services.printing (services.ipp-usb enables it by default). The
+        blacklist wins over boot.kernelModules, so ${device} would never
+        appear and every print job would fail. Keep services.printing.enable
+        false, or move printing to the CUPS usb backend instead.
+      '';
+    }
+  ];
+
   # Give the printer a stable node regardless of which lpN it enumerates as,
-  # and hand it to the lp group so neither CUPS nor the bridge needs root.
+  # and hand it to the lp group so the bridge does not need root.
   services.udev.extraRules = ''
     SUBSYSTEM=="usbmisc", KERNEL=="lp[0-9]*", ATTRS{idVendor}=="${epsonVendorId}", SYMLINK+="escpos0", GROUP="lp", MODE="0660", TAG+="systemd"
   '';
-
-  services.printing = {
-    enable = true;
-    # Bound to every interface but gated twice: allowFrom restricts CUPS
-    # itself to loopback and the tailnet, and the firewall below only opens
-    # 631 on tailscale0. The tailnet address is not known at build time, which
-    # is why this cannot simply be a listenAddresses entry.
-    listenAddresses = [ "*:631" ];
-    allowFrom = [ "localhost" tailnetCidr ];
-    # scribe must not advertise or accept queues from the LAN.
-    browsing = false;
-    defaultShared = false;
-    webInterface = false;
-    # No aarch64 driver exists for the TM-T20III (see README), so the queue is
-    # raw and writes through the file backend to the same udev-stable node the
-    # bridge uses. FileDevice is off by default in CUPS.
-    extraConf = ''
-      FileDevice Yes
-    '';
-  };
-
-  hardware.printers.ensurePrinters = [
-    {
-      name = "receipt";
-      description = "Epson TM-T20III (raw ESC/POS)";
-      location = "scribe";
-      deviceUri = "file://${device}";
-      # Raw: CUPS passes the job through untouched, so ESC/POS survives.
-      model = "raw";
-    }
-  ];
-  hardware.printers.ensureDefaultPrinter = "receipt";
 
   systemd.services.escpos-bridge = {
     description = "Authenticated ESC/POS bridge for the receipt printer";
@@ -394,7 +411,7 @@ in
       RestartSec = "5s";
 
       # Hardening. PrivateDevices stays off because the whole job is to write
-      # to a USB character device.
+      # to a USB character device; ProtectSystem=strict leaves /dev writable.
       NoNewPrivileges = true;
       PrivateTmp = true;
       ProtectSystem = "strict";
@@ -420,12 +437,9 @@ in
     };
   };
 
-  # Neither the CUPS queue nor the bridge is reachable from the LAN or the
-  # WAN. tailscale0 is the only interface they are published on.
-  networking.firewall.interfaces.tailscale0.allowedTCPPorts = [
-    631
-    bridgePort
-  ];
+  # The bridge is not reachable from the LAN or the WAN. tailscale0 is the
+  # only interface it is published on.
+  networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ bridgePort ];
 
   environment.systemPackages = [ printTest bridgeTest ];
 }

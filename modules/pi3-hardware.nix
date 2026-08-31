@@ -15,9 +15,6 @@
     # (lan78xx) as well as the printer and scanner. There is no PCIe bridge,
     # so pcie_brcmstb is deliberately absent compared to pi4-hardware.nix.
     initrd.availableKernelModules = [ "usbhid" "usb_storage" "lan78xx" ];
-    # usblp exposes the receipt printer as a character device, which is what
-    # both the ESC/POS bridge and the CUPS file backend write to.
-    kernelModules = [ "usblp" ];
   };
 
   hardware = {

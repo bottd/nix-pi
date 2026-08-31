@@ -39,6 +39,14 @@ let
       if [ -n "''${SCRIBE_SCANNER:-}" ]; then
         args+=(--device-name "$SCRIBE_SCANNER")
       fi
+      # No --source by default. sane-airscan spells its sources "Flatbed" and
+      # "ADF Duplex"; a bare "ADF" is not a valid value and would fail the
+      # option set with SANE_STATUS_INVAL. The ADS-1200 is sheet-fed, so its
+      # default source is already the feeder. Run `scanimage -A` against the
+      # real unit and set SCRIBE_SCAN_SOURCE if it needs pinning.
+      if [ -n "''${SCRIBE_SCAN_SOURCE:-}" ]; then
+        args+=(--source "$SCRIBE_SCAN_SOURCE")
+      fi
 
       echo "scribe-scan: starting run $run"
       # --batch keeps pulling pages until the ADF is empty; exit status 7
@@ -47,7 +55,6 @@ let
       scanimage "''${args[@]}" \
         --format=png \
         --batch="$stage/page-%03d.png" \
-        --source ADF \
         --resolution 300 \
         --mode Color || rc=$?
 

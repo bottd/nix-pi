@@ -67,23 +67,33 @@ says so in the journal.
 
 ### Printing
 
-Two paths share one udev-stable device node, `/dev/escpos0`:
+The printer is driven through `usblp` as a character device at `/dev/escpos0`,
+with an authenticated ESC/POS bridge in front of it. There is **no CUPS queue**,
+and that is forced rather than a shortcut — three independent reasons:
 
-- **ESC/POS bridge** (`escpos-bridge.service`, port 9110) — the path loge uses.
-  Bearer-token authenticated, published on `tailscale0` only. It passes raw
-  bytes straight through, so QR codes, formatting, cuts and status commands stay
-  available to whatever renders receipts on loge; this host deliberately knows
-  nothing about todos.
-- **CUPS queue** `receipt` — a *raw* queue for ad-hoc printing, restricted to
-  loopback and the tailnet CGNAT range (`100.64.0.0/10`) by `allowFrom` and by
-  the firewall. There is no aarch64 driver for the TM-T20III (Epson ships x86
-  binaries only), so a raw queue writing through the CUPS `file` backend is the
-  correct arrangement rather than a workaround — the printer's native language
-  *is* ESC/POS.
+- Epson ships no aarch64 CUPS driver for the TM-T20III, so any queue here would
+  have to be a raw one.
+- CUPS cannot drive a raw queue over a `file://` device at all. From
+  `cups-files.conf(5)` as shipped: *"File devices cannot be used with 'raw'
+  print queues - a PPD file is required."*
+- `services.printing.enable` sets `boot.blacklistedKernelModules = [ "usblp" ]`,
+  because the CUPS `usb` backend claims the device through libusb instead. CUPS
+  and `/dev/escpos0` are mutually exclusive.
 
-Port 9100 is not used anywhere; there is no unauthenticated JetDirect listener.
+Nothing is lost: ESC/POS *is* this printer's native language, so a spooler was
+only ever going to be a pass-through. Ad-hoc printing is
+`cat receipt.bin > /dev/escpos0`, or a curl at the bridge.
 
-Endpoints, all on the tailnet:
+`services.ipp-usb` (needed for the scanner) turns CUPS on by default, which would
+silently reintroduce the `usblp` blacklist and break every print job. An
+assertion in `modules/receipt-printer.nix` fails the build if `usblp` ever ends up
+blacklisted, so this cannot regress quietly.
+
+The bridge (`escpos-bridge.service`, port 9110) is bearer-token authenticated and
+published on `tailscale0` only. It passes raw bytes straight through, so QR
+codes, formatting, cuts and status commands stay available to whatever renders
+receipts on loge; this host deliberately knows nothing about todos. Port 9100 is
+not used anywhere — there is no unauthenticated JetDirect listener.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -92,8 +102,11 @@ Endpoints, all on the tailnet:
 | `POST` | `/print/text` | Body is UTF-8 text; the bridge adds init, feed and a partial cut, and encodes to CP437. |
 | `POST` | `/print/test` | Prints a clearly marked test receipt. |
 
-Jobs are capped at 1 MiB and serialised with `flock`, so a CUPS job and a bridge
-job cannot interleave on the device.
+The listener is dual-stack, because MagicDNS hands out both an A and an AAAA
+record for `scribe`. Bodies must use `Content-Length`; chunked requests are
+rejected rather than silently printing an empty receipt. Jobs are capped at
+1 MiB. Concurrent jobs are ordered by an in-process lock, and `usblp` refuses a
+second opener with `EBUSY`, which surfaces as a 502.
 
 ```sh
 curl -H "Authorization: Bearer $TOKEN" -X POST http://scribe:9110/print/test
@@ -115,6 +128,12 @@ scribe-scan        # capture the ADF into /var/lib/scribe/scans/<timestamp>/
 the spool in a single rename, so loge can never collect a half-written batch.
 Pages are 300 dpi colour PNGs. Set `SCRIBE_SCANNER` to pin a specific SANE device
 if a second scanner ever appears.
+
+No `--source` is passed by default. `sane-airscan` spells its sources `Flatbed`
+and `ADF Duplex` — a bare `ADF` is not a valid value and fails the option set
+with `SANE_STATUS_INVAL`. The ADS-1200 is sheet-fed, so its default source is
+already the feeder; run `scanimage -A` against the real unit and set
+`SCRIBE_SCAN_SOURCE` if it needs pinning.
 
 The spool is `/var/lib/scribe/scans`, mode `2770`, owned `pi:scanner`. loge
 collects from it over SSH on the tailnet and does the OCR and interpretation;
@@ -145,13 +164,15 @@ nothing, the fallbacks in order are: run the scanner from an x86 host with
 ### Recovery
 
 - **Nothing prints.** `scribe-print-test` writes a receipt straight to
-  `/dev/escpos0`, bypassing both CUPS and the bridge — it isolates the USB path.
-  Then `scribe-print-bridge-test` (needs root, to read the token) exercises the
-  full authenticated path.
-- **Printer node missing.** `ls -l /dev/escpos0`; `lsusb | grep -i epson`. The
+  `/dev/escpos0`, bypassing the bridge — it isolates the USB path. Then
+  `scribe-print-bridge-test` (needs root, to read the token) exercises the full
+  authenticated path.
+- **Printer node missing.** `ls -l /dev/escpos0`; `lsmod | grep usblp`;
+  `lsusb | grep -i epson`. If `usblp` is not loaded, check that nothing has
+  turned CUPS back on. The
   udev rule matches Epson's vendor ID `04b8` plus the `usblp` character device,
   not a product ID, so it survives a printer swap within the TM series.
-- **Check the services.** `systemctl status escpos-bridge cups ipp-usb tailscaled`,
+- **Check the services.** `systemctl status escpos-bridge ipp-usb tailscaled`,
   `journalctl -u escpos-bridge -b`. The bridge logs every job, rejection and
   disconnect. It deliberately keeps running when the printer is unplugged so
   `/health` stays answerable.
@@ -171,11 +192,13 @@ against a stub device, or by inspecting the generated configuration.
    vendor-ID udev match and that `usblp` binds rather than something else.
 3. `scribe-print-test` produces a legible receipt and cuts it.
 4. `scribe-print-bridge-test` prints, and `/health` reports the job.
-5. The CUPS `receipt` queue prints via `lp -d receipt -o raw`.
-6. `scribe-scan-list` detects the ADS-1200 through `ipp-usb`/`sane-airscan`.
+5. `scribe-scan-list` detects the ADS-1200 through `ipp-usb`/`sane-airscan`.
    **This is the one genuine unknown** — if it fails, the driver note above
    applies.
-7. `scribe-scan` captures a multi-page ADF batch.
+6. `scribe-scan` captures a multi-page ADF batch, and `scanimage -A` confirms
+   whether the default source is the feeder or `SCRIBE_SCAN_SOURCE` is needed.
+7. `lsmod | grep usblp` shows the module loaded (the assertion guards the
+   config, but only the board proves the module binds this printer).
 8. Both services come back cleanly after `reboot`, and after unplugging and
    replugging each device.
 9. Both devices work simultaneously on bus power; if not, add a powered hub.
