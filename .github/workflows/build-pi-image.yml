@@ -7,6 +7,12 @@ on:
 jobs:
   build-image:
     runs-on: ubuntu-22.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        # ward is intentionally absent: it was not built here before this
+        # matrix existed, and adding it is a separate change.
+        host: [cellar, scribe]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -17,11 +23,11 @@ jobs:
       - name: Setup nix environment
         uses: nicknovitski/nix-develop@v1
       - name: Build image
-        run: nix build .#cellar
+        run: nix build .#${{ matrix.host }}
       - name: Upload Pi image artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nixos-pi4-cellar-image
+          name: nixos-${{ matrix.host }}-image
           path: result/sd-image/*.img.zst
           retention-days: 30
           compression-level: 0 # Nix already handles compression

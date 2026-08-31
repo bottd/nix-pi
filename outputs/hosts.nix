@@ -14,6 +14,10 @@ let
     ward = mkPi [
       ../hosts/ward/configuration.nix
     ];
+
+    scribe = mkPi [
+      ../hosts/scribe/configuration.nix
+    ];
   };
 
 in
@@ -23,6 +27,7 @@ in
     packages.aarch64-linux = {
       cellar = hosts.cellar.config.system.build.sdImage;
       ward = hosts.ward.config.system.build.sdImage;
+      scribe = hosts.scribe.config.system.build.sdImage;
     };
   };
 }
