@@ -10,9 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ward is intentionally absent: it was not built here before this
-        # matrix existed, and adding it is a separate change.
-        host: [cellar, scribe]
+        host: [cellar, scribe, ward]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -31,3 +29,14 @@ jobs:
           path: result/sd-image/*.img.zst
           retention-days: 30
           compression-level: 0 # Nix already handles compression
+  flake-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install nix
+        uses: cachix/install-nix-action@v27
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Flake check
+        run: nix flake check
