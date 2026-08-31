@@ -72,6 +72,9 @@ _:
 
   networking.firewall.allowedTCPPorts = [ 2049 ];
   networking.firewall.allowedUDPPorts = [ 2049 ];
+  # openDefaultPorts covers the sync ports (22000, 21027) but not the GUI;
+  # the GUI is bound to 0.0.0.0 so it must be opened here, LAN-side only.
+  networking.firewall.interfaces.end0.allowedTCPPorts = [ 8384 ];
 
   services.syncthing = {
     enable = true;
