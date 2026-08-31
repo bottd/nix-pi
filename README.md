@@ -12,6 +12,23 @@ My NixOS configurations for Raspberry Pi. Using Github arm64 runners to build SD
 
 Build an image with `nix build .#<host>`.
 
+## Tailnet
+
+All three hosts join Tailscale as outbound-only clients (`modules/cloud-link.nix`):
+no route or DNS is ever accepted from the tailnet, and each node advertises its
+own `tag:<hostname>` (`tag:cellar`, `tag:ward`, `tag:scribe`) so the tailnet ACL
+can grant per-host access instead of trusting every peer. That tag must exist in
+the tailnet policy before a key for it can be issued — this is done in the
+Tailscale admin console, not in this repo.
+
+Every host expects a pre-authorized, single-use auth key at
+`/var/lib/secrets/tailscale-authkey`, installed the same way as scribe's (see
+below):
+
+```sh
+sudo install -Dm600 /dev/stdin /var/lib/secrets/tailscale-authkey <<< 'tskey-auth-...'
+```
+
 ## scribe
 
 `scribe` is the local hardware edge for the todo system hosted on loge. It owns

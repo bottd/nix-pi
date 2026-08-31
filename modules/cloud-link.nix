@@ -1,12 +1,12 @@
-_:
+{ config, ... }:
 {
-  # Private path between the home LAN and loge.
+  # Tailnet client, shared across all hosts.
   #
   # Tailscale is used strictly as an outbound client: tailscaled dials out to
   # the control plane and to peers, so the home router needs no inbound port
-  # forward and no printer/scanner port is ever reachable from the internet.
-  # Services that loge needs to reach are published on tailscale0 only (see
-  # receipt-printer.nix), never on end0/eth0 or the WAN.
+  # forward and no service is ever reachable from the internet through it.
+  # Services meant for the tailnet are published on tailscale0 only (e.g.
+  # scribe's receipt-printer.nix), never on end0/eth0 or the WAN.
   services.tailscale = {
     enable = true;
     # Opens tailscaled's UDP port so peers can negotiate a direct connection
@@ -29,18 +29,24 @@ _:
     authKeyFile = "/var/lib/secrets/tailscale-authkey";
 
     extraUpFlags = [
-      # scribe is an appliance: it should never accept routes or DNS from the
-      # tailnet, and never act as an exit node.
+      # These hosts are appliances: they should never accept routes or DNS
+      # from the tailnet, and never act as an exit node.
       "--accept-routes=false"
+      # ward is the LAN's own DNS server (AdGuard on port 53); accepting
+      # MagicDNS there would let the tailnet rewrite ward's resolv.conf with
+      # a resolver that is itself ward, which is circular. Keep this false
+      # everywhere for consistency.
       "--accept-dns=false"
-      # Tag the node so loge's side can be restricted with tailnet ACLs
-      # rather than by trusting every peer.
-      "--advertise-tags=tag:scribe"
+      # Tag the node (tag:<hostname>) so the tailnet ACL can grant per-host
+      # access instead of trusting every peer. The tag must exist in the
+      # tailnet policy before a key for it can be issued.
+      "--advertise-tags=tag:${config.networking.hostName}"
     ];
   };
 
   # Keep the tunnel observable: a flapping link should be obvious in the
-  # journal rather than silently degrading into "loge cannot print".
+  # journal rather than silently degrading into "the tailnet peer is
+  # unreachable" with no clue why.
   systemd.services.tailscaled = {
     serviceConfig.Restart = "always";
     serviceConfig.RestartSec = "5s";

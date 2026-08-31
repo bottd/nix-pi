@@ -5,6 +5,7 @@ _:
     ../../modules/nix-settings.nix
     ../../modules/networking.nix
     ../../modules/users.nix
+    ../../modules/cloud-link.nix
     ../../modules/poe-hat.nix
     ../../modules/storage.nix
   ];
