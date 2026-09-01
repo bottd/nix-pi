@@ -7,6 +7,10 @@ on:
 jobs:
   build-image:
     runs-on: ubuntu-22.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [cellar, scribe, ward]
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -17,11 +21,22 @@ jobs:
       - name: Setup nix environment
         uses: nicknovitski/nix-develop@v1
       - name: Build image
-        run: nix build .#cellar
+        run: nix build .#${{ matrix.host }}
       - name: Upload Pi image artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nixos-pi4-cellar-image
+          name: nixos-${{ matrix.host }}-image
           path: result/sd-image/*.img.zst
           retention-days: 30
           compression-level: 0 # Nix already handles compression
+  flake-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Install nix
+        uses: cachix/install-nix-action@v27
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Flake check
+        run: nix flake check
